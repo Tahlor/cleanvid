@@ -25,13 +25,13 @@ Examples:
   # Analyze a video (show status, no execution)
   python run_pipeline.py --video_file "movie.mp4" --analyze
   
-  # Run full pipeline
-  python run_pipeline.py --video_file "movie.mp4"
+  # Run full pipeline unattended (includes any matching subtitle for a new mute list)
+  python run_pipeline.py --video_file "movie.mp4" --yes
   
   # Force redo from Step 3 (transcription) onwards
   python run_pipeline.py --video_file "movie.mp4" --force_step 3
   
-  # Enable subtitle merge (Step 4, normally skipped)
+  # Explicitly re-audit subtitles and regenerate the mute list
   python run_pipeline.py --video_file "movie.mp4" --do_merge
   
   # Run only up to Step 5 (generate mute list, don't create video)
@@ -58,6 +58,7 @@ Examples:
                         help="Skip subtitle cross-check even when available")
     
     # Mode
+    parser.add_argument("--yes", "-y", action="store_true", help="Run without interactive confirmation")
     parser.add_argument("--analyze", action="store_true",
                         help="Analyze only, don't execute")
     
@@ -65,7 +66,7 @@ Examples:
     
     # Create pipeline
     video_path = Path(args.video_file)
-    if not video_path.exists():
+    if not video_path.is_file():
         print(f"Error: Video file not found: {video_path}")
         sys.exit(1)
         
@@ -73,10 +74,15 @@ Examples:
     pipeline = create_pipeline_for_video(video_path, Path(args.responses))
     
     # Apply overrides
+    for option in ("subtitle_file", "response_file"):
+        value = getattr(args, option)
+        if value and not Path(value).is_file():
+            parser.error(f"--{option} does not exist: {value}")
     if args.subtitle_file:
         pipeline.context.subtitle_path = Path(args.subtitle_file)
     if args.response_file:
         pipeline.context.response_path = Path(args.response_file)
+    pipeline.detect_status()
         
     # Preserve saved lists by default; make an explicit review cascade.
     if args.do_merge and args.skip_merge:
@@ -126,10 +132,14 @@ Examples:
         
     # Confirm and run
     print()
-    response = input("Proceed? [y/N]: ")
-    if response.lower() != 'y':
-        print("Aborted.")
-        return
+    if not args.yes and summary["will_run"]:
+        try:
+            response = input("Proceed? [y/N]: ")
+        except EOFError:
+            parser.error("noninteractive execution requires --yes")
+        if response.strip().lower() != "y":
+            print("Aborted.")
+            return 1
         
     print("\n=== Running Pipeline ===")
     
@@ -143,8 +153,13 @@ Examples:
             
     pipeline.run(callback=callback)
     
+    if any(step.status == StepStatus.ERROR for step in pipeline.steps):
+        print("\n=== FAILED ===", file=sys.stderr)
+        return 1
     print("\n=== Complete ===")
+    print(f"Output: {pipeline.context.clean_video_path}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
