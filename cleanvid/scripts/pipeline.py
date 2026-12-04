@@ -236,7 +236,9 @@ class Pipeline:
             
         import re
         for f in sorted(p.glob(f"*{extension}"), key=lambda x: x.stat().st_mtime_ns, reverse=True):
-            safe_stem = re.sub(r'_\d{4}-\d{2}-\d{2}.*
+            safe_stem = re.sub(r'_\d{4}-\d{2}-\d{2}.*$', '', f.stem).casefold()
+            if safe_stem == target_stem:
+                return f
         return None
         
     def _find_subtitle_file(self) -> tuple[Optional[Path], float]:
