@@ -46,6 +46,8 @@ Examples:
     # Overrides
     parser.add_argument("--subtitle_file", help="Override subtitle file path")
     parser.add_argument("--response_file", help="Override response file path")
+    parser.add_argument("--require-subtitles", action="store_true", help="Fail rather than process a new mute list without a matching subtitle")
+    parser.add_argument("--download-subtitles", action="store_true", help="Use configured OpenSubs CLI for a missing English subtitle")
     
     # Pipeline Control
     parser.add_argument("--force_step", type=int, choices=[1,2,3,4,5,6], 
@@ -82,6 +84,18 @@ Examples:
         pipeline.context.subtitle_path = Path(args.subtitle_file)
     if args.response_file:
         pipeline.context.response_path = Path(args.response_file)
+    if args.require_subtitles and args.skip_merge:
+        parser.error("--require-subtitles cannot be used with --skip_merge")
+    if args.download_subtitles and not pipeline.context.subtitle_path and not args.analyze:
+        from scripts.subtitle_audit import download_subtitle
+        try:
+            download_subtitle(video_path)
+            pipeline.context.subtitle_path, pipeline.context.subtitle_match_confidence = pipeline._find_subtitle_file()
+        except Exception as exc:
+            print(f"Subtitle acquisition failed: {type(exc).__name__}", file=sys.stderr)
+            return 1
+    if args.require_subtitles and not pipeline.context.subtitle_path:
+        parser.error("No matching English subtitle; provide --subtitle_file or --download-subtitles")
     pipeline.detect_status()
         
     # Preserve saved lists by default; make an explicit review cascade.
@@ -93,7 +107,7 @@ Examples:
         pipeline.apply_force_cascade(4)
     elif args.skip_merge or not pipeline.context.subtitle_path:
         pipeline.steps[3].skip = True
-    elif args.subtitle_file or (args.force_step and args.force_step <= 4):
+    elif args.require_subtitles or args.subtitle_file or args.download_subtitles or (args.force_step and args.force_step <= 4):
         pipeline.steps[3].skip = False
     # An explicit step-6 rebuild must never regenerate saved mute timestamps.
     
@@ -157,7 +171,8 @@ Examples:
         print("\n=== FAILED ===", file=sys.stderr)
         return 1
     print("\n=== Complete ===")
-    print(f"Output: {pipeline.context.clean_video_path}")
+    if pipeline.context.clean_video_path.is_file():
+        print(f"Output: {pipeline.context.clean_video_path}")
     return 0
 
 
