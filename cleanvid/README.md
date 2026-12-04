@@ -1,5 +1,21 @@
 # CleanVid Usage
 
+## End-to-end command (recommended for a new movie)
+
+Run from the inner `cleanvid/` directory with FFmpeg, the Python dependencies, and the existing Google Video Intelligence credentials configured. Keep credentials out of source control. This example requires a matching English subtitle; if missing, it attempts a single download through the configured official OpenSubs CLI.
+
+```sh
+python scripts/run_pipeline.py --video_file "movie.mkv" --analyze
+python scripts/run_pipeline.py --video_file "movie.mkv" --yes --require-subtitles --download-subtitles
+```
+
+For an already downloaded alternate filename, supply `--subtitle_file "release.en.srt"` instead. A subtitle must pass transcript-based alignment before the new mute list is generated. A failed alignment stops processing; use another release instead of assuming subtitle times are correct. Use `--skip_merge` only when explicitly accepting transcription-only coverage.
+
+The pipeline extracts one full-duration original-audio FLAC (mono 16 kHz), uses Google Video Intelligence word timestamps, aligns subtitles using local phrase anchors, generates the mute list and renders a separate `_clean` video. The renderer verifies the output streams, default clean audio, preserved original audio and sampled mute silence. Source video is not overwritten. Existing mute lists are preserved by default; use the separate subtitle audit below to extend an existing list without dropping its intervals. Large inputs exceeding provider limits need a future offset-aware segmentation implementation.
+
+`--yes` authorizes noninteractive execution, including any necessary billed transcription. A processing error returns a nonzero exit code. Do not treat the presence of a filename alone as proof of complete censoring.
+
+
 ## Basic Usage (IDE)
 1. Open `MAIN.py`.
 2. Run the script.
@@ -40,7 +56,7 @@ python scripts/cleanvid_gui.py
 | 1 | Extract Audio | Auto |
 | 2 | Upload Audio | Auto |
 | 3 | Transcribe | Auto |
-| 4 | Merge Subtitles | **Skipped** (opt-in) |
+| 4 | Merge Subtitles | Auto for new mute lists when a matching SRT is available |
 | 5 | Generate Mute List | Auto |
 | 6 | Apply Mute List | Auto |
 
@@ -61,8 +77,8 @@ python scripts/cleanvid_gui.py
 # Analyze a video (show status, no execution)
 python scripts/run_pipeline.py --video_file "movie.mp4" --analyze
 
-# Run full pipeline
-python scripts/run_pipeline.py --video_file "movie.mp4"
+# Run full pipeline, requiring subtitles for new processing
+python scripts/run_pipeline.py --video_file "movie.mp4" --yes --require-subtitles
 
 # Force redo from Step 3 (transcription) onwards
 python scripts/run_pipeline.py --video_file "movie.mp4" --force_step 3
