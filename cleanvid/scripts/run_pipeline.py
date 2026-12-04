@@ -107,8 +107,13 @@ Examples:
         pipeline.apply_force_cascade(4)
     elif args.skip_merge or not pipeline.context.subtitle_path:
         pipeline.steps[3].skip = True
-    elif args.require_subtitles or args.subtitle_file or args.download_subtitles or (args.force_step and args.force_step <= 4):
-        pipeline.steps[3].skip = False
+    elif args.subtitle_file or args.download_subtitles or (args.force_step and args.force_step <= 4):
+        # A fresh mute list gets the subtitle merge automatically. Existing
+        # mute lists are not silently replaced or marked newly verified.
+        if not pipeline._check_mute_list_exists() or (args.force_step and args.force_step <= 4):
+            pipeline.steps[3].skip = False
+    if args.require_subtitles and pipeline.steps[3].skip and not pipeline._check_merged():
+        parser.error("Saved mute list has no matching subtitle audit; use subtitle_audit.py to review it without discarding existing intervals")
     # An explicit step-6 rebuild must never regenerate saved mute timestamps.
     
     # Apply stop
