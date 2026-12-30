@@ -1,5 +1,7 @@
-# Use a separate environment for local visual scanning.
+# Optional dependencies for Google and local visual scanning.
 nudenet==3.4.2
 opencv-python-headless>=4.8,<4.12
 numpy>=1.24,<2
 onnxruntime>=1.19,<2
+google-cloud-storage>=2,<4
+google-cloud-videointelligence>=2,<3

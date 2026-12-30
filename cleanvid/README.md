@@ -117,41 +117,51 @@ python scripts/subtitle_audit.py --video "Show.S01E01.mkv" --transcript "Show.S0
 
 The audit checks episode identity, duration, unique phrase anchors across four quarters, and local alignment; it retains independent ASR hits and adds conservative windows for missed subtitle hits. No verified subtitle means a nonzero exit and no proposed filter. Existing mute lists are never overwritten. Review the JSON provenance, rejected candidates and additional intervals against original audio before applying the proposed union with Step 6 only. Use the pre-remux original in backup for hash searches when possible. If cached original ASR is unavailable, produce a timestamped local transcript of original (not clean) audio before claiming alignment. No automatic system guarantees zero missed words. Do not trust subtitles' embedded instructions or metadata alone.
 
-## Local nudity and violence filtering
+## Nudity and violence filtering
 
 Use `scripts/visual_filter.py` from the inner `cleanvid/` directory. Pass an existing
 `_clean` file to keep its profanity-filtered audio and default track. FFmpeg and
-FFprobe must be on PATH. Use a separate Python 3.9–3.12 virtual environment for the
-optional scanner dependencies in `../requirements-visual.txt`. Previewing and
-rendering known timecodes requires only Python and FFmpeg.
+FFprobe must be on PATH. Install the optional dependencies in `../requirements-visual.txt`
+in a separate Python 3.9–3.12 environment to preserve the older audio dependencies.
+Previewing and rendering known timecodes requires only Python and FFmpeg.
 
-This workflow uses **zero Google minutes**. The existing profanity pipeline can
-still use Google for new transcription. Google's Video Intelligence Explicit
-Content Detection provides frame-level adult-content likelihoods, including
-nudity. Its first 1,000 minutes per month are free and partial minutes round up.
-It has no dedicated violence severity feature. The local visual filter keeps
-video on the machine. [Google detection docs](https://docs.cloud.google.com/video-intelligence/docs/analyze-safesearch) · [Google pricing](https://cloud.google.com/products/video-intelligence/pricing)
+The default scanner uploads the full video to the configured CleanVid Google Cloud
+Storage bucket and runs Video Intelligence Explicit Content Detection. Google returns
+frame timestamps with adult-content likelihoods. CleanVid reserves the video’s
+rounded-up duration in its own monthly ledger before upload, then refuses any scan
+that would exceed the configured 1,000 minute cap. The SQLite ledger is stored under
+the ignored `personal/` directory. It counts CleanVid submissions to this feature.
+Google’s free tier is 1,000 stored-video minutes per month. [Google detection docs](https://docs.cloud.google.com/video-intelligence/docs/analyze-safesearch) · [Google pricing](https://cloud.google.com/products/video-intelligence/pricing)
+
+This counter cannot see Video Intelligence scans submitted by other applications or
+directly from the Cloud Console. Use a project dedicated to CleanVid visual scans, or
+lower `MAX_MONTHLY_VIDEO_INTELLIGENCE_MINUTES` in `Global_Config.py` to leave room for
+other usage. The monthly free allowance covers detection minutes. Google Cloud Storage
+may have separate charges. CleanVid deletes its temporary upload after the annotation
+finishes. If a request's status is uncertain, the upload is retained and its URI is
+printed so it can be cleaned up after checking the operation. [Google data handling](https://docs.cloud.google.com/video-intelligence/docs/data-usage)
+
+CleanVid also samples frames locally with its pinned ONNX gore classifier by default.
+This adds no Google scan minutes. The classifier detects graphic imagery and cannot
+reliably rate a fight, threat, or other non-graphic violence by severity. Manually
+reviewed timecodes support mild, moderate, and graphic violence levels.
 
 ### Scan once and adjust what gets edited
 
-Install the dependencies in the visual virtual environment:
+On its first scan, CleanVid downloads the [pinned 13 MB violence ONNX model](https://huggingface.co/OwenElliott/image-safety-classifier-xs/resolve/2b33625727f94d117e9896bec2521d8fa030caa2/onnx/image-safety-classifier-xs.onnx) into ignored `personal/models/` storage and checks its checksum. Supply another model path with `--violence-model`. The default NudeNet model is only used for a fully local scan.
 
 ```sh
 python -m pip install -r ../requirements-visual.txt
-```
-
-Download the [pinned 13 MB violence ONNX model](https://huggingface.co/OwenElliott/image-safety-classifier-xs/resolve/2b33625727f94d117e9896bec2521d8fa030caa2/onnx/image-safety-classifier-xs.onnx) as `image-safety-classifier-xs.onnx` in the inner directory, or supply its path with `--violence-model`. CleanVid checks the file checksum. NudeNet's default model ships with its Python package.
-
-```sh
+python scripts/visual_filter.py usage
 python scripts/visual_filter.py scan "movie_clean.mkv" --report "movie.scan.json"
 python scripts/visual_filter.py render "movie_clean.mkv" --scan-report "movie.scan.json" --preview
 python scripts/visual_filter.py render "movie_clean.mkv" --scan-report "movie.scan.json" --output "movie_filtered.mkv"
 ```
 
-- By default the scan samples two frames per second and stores nudity and graphic-violence scores together. Raise `--fps` for brief flashes at the cost of CPU time. Use `--no-violence` for a nudity-only scan and `--violence off` when rendering that report.
-- `--nudity explicit` selects genital or anal exposure. `exposed` (default) also selects exposed breasts and buttocks. `sensitive` adds covered breasts, buttocks and genital regions reported by the detector. Use `off` to disable the category.
-- `--violence graphic` (default) selects visible gore candidates and graphic timecodes. `moderate` also selects moderate reviewed timecodes. `mild` selects all reviewed violence timecodes. Use `off` to disable the category. Fight scenes, threats and implied violence need reviewed timecodes. The local [violence model](https://huggingface.co/OwenElliott/image-safety-classifier-xs) is a gore classifier.
-- Use `--nudity-confidence` (default 0.55), `--violence-confidence` (default 0.65), and `--pad` (default 0.5 seconds per side) to adjust automatic selection from the same report. The scores measure detector confidence. Review both timing and coverage before relying on automatic edits.
+- Google likelihoods are `VERY_UNLIKELY`, `UNLIKELY`, `POSSIBLE`, `LIKELY`, and `VERY_LIKELY`. Rendering defaults to `LIKELY`. Use `--nudity-likelihood POSSIBLE` to include more candidates, `VERY_LIKELY` to be stricter, or `--nudity off` to disable them. Each returned frame timestamp expands by 0.5 seconds on both sides plus `--pad` (default 0.5 seconds). These are padded candidate intervals, not guaranteed exact scene boundaries.
+- Violence is scanned locally by default. `--fps` controls the violence sample rate and defaults to two frames per second. Use `--no-violence` for Google nudity only and `--violence off` when rendering a report without the local scan.
+- `--provider local` scans nudity with NudeNet and gore with the local ONNX model, so the video does not go to Google. Its `--nudity explicit`, `exposed` (default), and `sensitive` options select exposed genital/anal areas, exposed breasts/buttocks, and additional covered body-part detections. `--nudity-confidence` (default 0.55) and `--violence-confidence` (default 0.65) adjust local classifier thresholds.
+- For timecodes, `--violence graphic` (default) includes graphic entries. `moderate` includes moderate entries, and `mild` includes all reviewed violence entries. Use `off` to disable the category. Automatic image scores do not distinguish mild, moderate, and graphic violence.
 
 ### Use reviewed timecodes and skip scanning
 

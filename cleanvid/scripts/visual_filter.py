@@ -1,4 +1,4 @@
-"""Local visual detection with reusable scores and reviewed timecodes."""
+"""Google and local video-content scanning with reusable scores and timecodes."""
 
 import argparse
 from dataclasses import dataclass
@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
+from urllib.request import urlopen
 
 
 FFMPEG = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-xerror"]
@@ -22,8 +24,19 @@ NUDITY_CLASSES = {
 }
 NUDITY_LEVELS = tuple(NUDITY_CLASSES)
 VIOLENCE_LEVELS = ("graphic", "moderate", "mild")
+GOOGLE_LIKELIHOODS = ("VERY_UNLIKELY", "UNLIKELY", "POSSIBLE", "LIKELY", "VERY_LIKELY")
 VIOLENCE_MODEL_SHA256 = "8c28c49d9075f3ad15ebdc2961f02d5b3f99be944815b848b49c9f0e6f3fb689"
+VIOLENCE_MODEL_URL = (
+    "https://huggingface.co/OwenElliott/image-safety-classifier-xs/resolve/"
+    "2b33625727f94d117e9896bec2521d8fa030caa2/onnx/image-safety-classifier-xs.onnx"
+)
+DEFAULT_VIOLENCE_MODEL = Path("personal/models/image-safety-classifier-xs.onnx")
 SCAN_VERSION = 1
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PROJECT_DIR = SCRIPT_DIR.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
 
 
 @dataclass(frozen=True)
@@ -63,6 +76,30 @@ def local_path(value):
     return path
 
 
+def ensure_violence_model(path):
+    path = Path(path)
+    if path.exists():
+        return path
+    if path != DEFAULT_VIOLENCE_MODEL:
+        raise ValueError(f"Violence model file not found: {path}")
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.download")
+    try:
+        checksum = hashlib.sha256()
+        with urlopen(VIOLENCE_MODEL_URL, timeout=60) as response, temporary.open("xb") as destination:
+            while chunk := response.read(1024 * 1024):
+                checksum.update(chunk)
+                destination.write(chunk)
+        if checksum.hexdigest() != VIOLENCE_MODEL_SHA256:
+            raise ValueError("Downloaded violence model checksum does not match the pinned model")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+    return path
+
+
 def publish(staged, destination):
     # Reserve this name exclusively so concurrent renders cannot overwrite each other.
     with destination.open("xb"):
@@ -74,18 +111,26 @@ def publish(staged, destination):
         raise
 
 
-def scan(video, media, fps, violence_model):
+def scan(video, media, fps, violence_model, detect_nudity=True):
     try:
         import cv2
         import numpy as np
-        import onnxruntime as ort
-        from nudenet import NudeDetector
     except ImportError as exc:
-        raise ValueError("Install requirements-visual.txt to run local scans") from exc
+        raise ValueError("Install requirements-visual.txt to run local frame scans") from exc
 
-    nude_detector = NudeDetector()
+    nude_detector = None
+    if detect_nudity:
+        try:
+            from nudenet import NudeDetector
+        except ImportError as exc:
+            raise ValueError("Install requirements-visual.txt to run local nudity scans") from exc
+        nude_detector = NudeDetector()
     gore_detector = None
     if violence_model is not None:
+        try:
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise ValueError("Install requirements-visual.txt to scan violence locally") from exc
         if digest(local_path(violence_model)) != VIOLENCE_MODEL_SHA256:
             raise ValueError("Unexpected violence model; use the pinned ONNX file in the README")
         options = ort.SessionOptions()
@@ -112,11 +157,12 @@ def scan(video, media, fps, violence_model):
                 if len(chunk) != frame_size:
                     raise ValueError("FFmpeg produced a partial video frame")
                 rgb = np.frombuffer(chunk, dtype=np.uint8).reshape(side, side, 3)
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 scores = {}
-                for detection in nude_detector.detect(bgr):
-                    label = detection["class"]
-                    scores[label] = max(scores.get(label, 0.0), float(detection["score"]))
+                if nude_detector is not None:
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    for detection in nude_detector.detect(bgr):
+                        label = detection["class"]
+                        scores[label] = max(scores.get(label, 0.0), float(detection["score"]))
                 gore = None
                 if gore_detector is not None:
                     resized = cv2.resize(rgb, (224, 224), interpolation=cv2.INTER_LINEAR)
@@ -129,6 +175,88 @@ def scan(video, media, fps, violence_model):
             if process.poll() is None:
                 process.kill()
     return frames
+
+
+def scan_google_explicit(video, duration):
+    """Upload one source video, annotate explicit content, then remove the upload."""
+    import Global_Config
+    import video_utilization
+
+    try:
+        from google.cloud import storage, videointelligence
+    except ImportError as exc:
+        raise ValueError("Install the Google Cloud dependencies from requirements-visual.txt") from exc
+
+    if duration > 3 * 60 * 60:
+        raise ValueError("Google Video Intelligence accepts videos up to three hours long")
+    if video.stat().st_size > 50 * 1024**3:
+        raise ValueError("Google Video Intelligence accepts videos up to 50 GB")
+    credentials_path = Path(Global_Config.GCS_CREDENTIALS_PATH)
+    if not credentials_path.is_absolute():
+        credentials_path = credentials_path.resolve()
+    if not credentials_path.is_file():
+        raise ValueError(
+            "Google ADC credentials are unavailable. Configure credentials/ for the existing CleanVid bucket"
+        )
+
+    reservation_id, billed_minutes = video_utilization.reserve(video.name, duration)
+    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(credentials_path)
+    blob = None
+    operation = None
+    request_attempted = False
+    try:
+        storage_client = storage.Client()
+        bucket = storage_client.get_bucket(Global_Config.BUCKET_NAME)
+        object_name = f"cleanvid-visual/{uuid.uuid4().hex}{video.suffix.lower()}"
+        blob = bucket.blob(object_name)
+        blob.upload_from_filename(str(video), if_generation_match=0)
+        storage_uri = f"gs://{Global_Config.BUCKET_NAME}/{object_name}"
+
+        client = videointelligence.VideoIntelligenceServiceClient()
+        request_attempted = True
+        operation = client.annotate_video(
+            request={
+                "input_uri": storage_uri,
+                "features": [videointelligence.Feature.EXPLICIT_CONTENT_DETECTION],
+            }
+        )
+        video_utilization.mark_submitted(reservation_id)
+        response = operation.result(timeout=6 * 60 * 60)
+        if not response.annotation_results:
+            raise ValueError("Google returned no annotation results for this video")
+        annotation = response.annotation_results[0].explicit_annotation
+        frames = []
+        for frame in annotation.frames:
+            offset = frame.time_offset
+            nanos = getattr(offset, "nanos", None)
+            if nanos is None:
+                nanos = getattr(offset, "microseconds", 0) * 1000
+            frames.append({
+                "time": float(offset.seconds) + nanos / 1_000_000_000,
+                "likelihood": videointelligence.Likelihood(frame.pornography_likelihood).name,
+            })
+        return frames, billed_minutes
+    except Exception:
+        # Once the annotate call may have reached Google, retain the reservation
+        # because the request could be billable even if its response was lost.
+        if not request_attempted:
+            video_utilization.release(reservation_id)
+        raise
+    finally:
+        if blob is not None:
+            still_running = request_attempted and (operation is None or not operation.done())
+            if still_running:
+                print(
+                    f"Google request status is uncertain. Temporary upload retained at gs://"
+                    f"{Global_Config.BUCKET_NAME}/{object_name}",
+                    file=sys.stderr,
+                )
+            else:
+                try:
+                    blob.delete()
+                except Exception as exc:
+                    print(f"Google scan finished, but temporary upload cleanup failed: {type(exc).__name__}",
+                          file=sys.stderr)
 
 
 def number(value, label, minimum, maximum):
@@ -149,11 +277,27 @@ def scan_ranges(report, video, args):
     if report.get("version") != SCAN_VERSION or report.get("sha256") != digest(video):
         raise ValueError("Scan report does not match this exact file; rescan the input")
     fps = number(report["fps"], "scan fps", 0.25, 30)
-    frames = report["frames"]
-    if not isinstance(frames, list) or not frames:
-        raise ValueError("Scan report has no frame scores")
+    frames = report.get("frames", [])
+    if not isinstance(frames, list):
+        raise ValueError("Scan report has invalid local frame scores")
     if args.violence != "off" and not report["scan_violence"]:
         raise ValueError("This report lacks a violence scan; rescan or use --violence off")
+    provider = report.get("provider", "local")
+    if provider == "google" and args.nudity != "off":
+        likelihoods = report.get("google_nudity_frames", [])
+        if not isinstance(likelihoods, list):
+            raise ValueError("Scan report has invalid Google frame annotations")
+        threshold = GOOGLE_LIKELIHOODS.index(args.nudity_likelihood)
+        for frame in likelihoods:
+            likelihood = frame["likelihood"]
+            if likelihood not in GOOGLE_LIKELIHOODS:
+                raise ValueError(f"Unknown Google content likelihood: {likelihood}")
+            if GOOGLE_LIKELIHOODS.index(likelihood) >= threshold:
+                center = number(frame["time"], "Google frame timestamp", 0, math.inf)
+                yield center - 0.5 - args.pad, center + 0.5 + args.pad
+    elif provider != "local":
+        raise ValueError(f"Unknown scan provider: {provider}")
+
     nude_labels = set().union(*(NUDITY_CLASSES[level] for level in accepted_levels(NUDITY_LEVELS, args.nudity)))
     for index, (labels, gore) in enumerate(frames):
         nude = any(number(score, label, 0, 1) >= args.nudity_confidence
@@ -327,13 +471,16 @@ def read_json(path):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Scan and edit nudity and violence locally. Uses zero Google minutes.")
+    parser = argparse.ArgumentParser(description="Scan and edit nudity and violence with Google and local models")
     commands = parser.add_subparsers(dest="command", required=True)
-    scanner = commands.add_parser("scan", help="Save both kinds of frame scores for later review")
+    commands.add_parser("usage", help="Show CleanVid's current monthly Google scan ledger")
+    scanner = commands.add_parser("scan", help="Scan once and save scores for later review")
     scanner.add_argument("video", type=Path)
     scanner.add_argument("--report", required=True, type=Path)
+    scanner.add_argument("--provider", choices=("google", "local"), default="google",
+                         help="Google adult-content timestamps, or fully local nudity scan")
     scanner.add_argument("--fps", type=float, default=2, help="Samples per second, default 2")
-    scanner.add_argument("--violence-model", type=Path, default=Path("image-safety-classifier-xs.onnx"))
+    scanner.add_argument("--violence-model", type=Path, default=DEFAULT_VIOLENCE_MODEL)
     scanner.add_argument("--no-violence", action="store_true", help="Scan nudity only")
     renderer = commands.add_parser("render", help="Preview or apply selected edits from a scan or timecodes")
     renderer.add_argument("video", type=Path)
@@ -343,6 +490,8 @@ def main(argv=None):
     renderer.add_argument("--preview", action="store_true")
     renderer.add_argument("--mode", choices=("black", "cut"), default="black")
     renderer.add_argument("--nudity", choices=("off", *NUDITY_LEVELS), default="exposed")
+    renderer.add_argument("--nudity-likelihood", choices=GOOGLE_LIKELIHOODS, default="LIKELY",
+                          help="Minimum Google frame likelihood; used for Google scan reports")
     renderer.add_argument("--violence", choices=("off", *VIOLENCE_LEVELS), default="graphic",
                           help="Minimum timecode severity; automatic detection covers visible gore")
     renderer.add_argument("--nudity-confidence", type=float, default=0.55)
@@ -353,24 +502,54 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     try:
+        if args.command == "usage":
+            import video_utilization
+            used, limit = video_utilization.monthly_usage()
+            print(f"CleanVid Google explicit-content usage this month: {used}/{limit} rounded-up minutes")
+            return 0
+
         video = local_path(args.video)
         media = probe(video)
         if args.command == "scan":
             if args.report.exists():
                 raise ValueError(f"Report already exists: {args.report}")
+            args.report.parent.mkdir(parents=True, exist_ok=True)
             fps = number(args.fps, "fps", 0.25, 30)
-            model = None if args.no_violence else args.violence_model
+            model = None if args.no_violence else ensure_violence_model(args.violence_model)
             source_digest = digest(video)
-            frames = scan(video, media, fps, model)
+            if args.provider == "local":
+                frames = scan(video, media, fps, model)
+                google_nudity_frames = []
+                billed_minutes = None
+            else:
+                frames = scan(video, media, fps, model, detect_nudity=False) if model else []
+                google_nudity_frames, billed_minutes = scan_google_explicit(video, media.duration)
             if source_digest != digest(video):
                 raise ValueError("The video changed during the scan")
             with tempfile.TemporaryDirectory(prefix=".cleanvid-", dir=args.report.parent) as temp:
                 staged = Path(temp) / "scan.json"
-                doc = {"version": SCAN_VERSION, "sha256": source_digest, "fps": fps,
-                       "scan_violence": model is not None, "frames": frames}
+                doc = {
+                    "version": SCAN_VERSION,
+                    "sha256": source_digest,
+                    "provider": args.provider,
+                    "fps": fps,
+                    "scan_nudity": True,
+                    "scan_violence": model is not None,
+                    "frames": frames,
+                    "google_nudity_frames": google_nudity_frames,
+                }
                 staged.write_text(json.dumps(doc, separators=(",", ":"), allow_nan=False), encoding="utf-8")
                 publish(staged, args.report)
-            print(f"Saved {len(frames)} local frame samples to {args.report}")
+            if billed_minutes is None:
+                print(f"Saved {len(frames)} local frame samples to {args.report}")
+            else:
+                import video_utilization
+                used, limit = video_utilization.monthly_usage()
+                print(
+                    f"Saved {len(google_nudity_frames)} Google frame annotations and "
+                    f"{len(frames)} local violence samples to {args.report}. "
+                    f"CleanVid video scan usage: {used}/{limit} rounded-up minutes this month."
+                )
             return 0
 
         if not (args.scan_report or args.timecodes) or not (args.preview or args.output):
@@ -392,7 +571,7 @@ def main(argv=None):
         return 0
     except subprocess.CalledProcessError as exc:
         print(f"Media tool failed with status {exc.returncode}: {exc.stderr or exc.cmd[0]}", file=sys.stderr)
-    except (ValueError, TypeError, OSError, KeyError, RuntimeError) as exc:
+    except Exception as exc:
         print(f"Visual filtering failed: {exc}", file=sys.stderr)
     return 1
 
